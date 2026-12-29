@@ -70,6 +70,25 @@ test("buildSession: spend limit lands on the token action, sudo elsewhere, permi
   assert.equal(a.session.permitERC4337Paymaster, true);
 });
 
+test("buildSession: a token's spend limit goes on one action only — a second one would be a second budget", () => {
+  const signer = "0x3333333333333333333333333333333333333333", spend = [{ token: USDC, limit: 100_000n }];
+  const transfer = { target: USDC, signature: "transfer(address,uint256)" }, approve = { target: USDC, signature: "approve(address,uint256)" };
+  const build = (actions, s = spend) => buildSession({ signer, actions, spend: s }, 181228);
+  assert.throws(() => build([transfer, approve]), /would apply to both transfer\(address,uint256\) and approve\(address,uint256\)/);
+  assert.throws(() => build([transfer, { target: USDC.toLowerCase(), selector: "0x39509351" }]), /and 0x39509351/, "matched by token address, any case");
+  assert.throws(() => build([transfer, transfer]), /would apply to both/);
+  // opting the second action out is the caller's explicit choice — it then carries only the policies it was given
+  const sudo = build([transfer, { ...approve, spendLimit: false }]).session;
+  assert.equal(sudo.actions[1].actionPolicies[0].policy.toLowerCase(), "0x0000000000feec8d74e3143fbabbca515358d869");
+  // one limited action per token is fine, and so are other contracts next to it
+  const OTHER = "0x4444444444444444444444444444444444444444";
+  const two = build([transfer, { target: OTHER, signature: "approve(address,uint256)" }, { target: ADDRESSES.multicall3, selector: "0x42cbb15c" }], [...spend, { token: OTHER, limit: 5n }]).session;
+  assert.deepEqual(two.actions.map((a) => a.actionPolicies[0].policy.toLowerCase()),
+    ["0x000000000033212e272655d8a22402db819477a6", "0x000000000033212e272655d8a22402db819477a6", "0x0000000000feec8d74e3143fbabbca515358d869"]);
+  // no `spend` for the token → nothing to duplicate
+  assert.doesNotThrow(() => build([transfer, approve], []));
+});
+
 test("withLane: viem's Date.now() key must not leak into the validator/type bytes", async () => {
   const { withLane, ROOT_NONCE_KEY } = await import("../dist/index.js");
   const base = sessionNonceKey();
