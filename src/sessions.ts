@@ -24,6 +24,7 @@ export type ActionSpec = {
    * false = don't attach the session's `spend` limit for this token to this action. For actions that call the token
    * but move nothing out — e.g. `feeApproveAction`, whose approve to the paymaster is bounded by its own policy and
    * would otherwise be counted against the spending limit as if it were a transfer.
+   * Give such an action its own `policies`: with neither the limit nor a policy it is unlimited (sudo).
    */
   spendLimit?: false;
 };
@@ -33,7 +34,11 @@ export type SessionSpec = {
   signer: Address;
   /** What the agent may call. Anything else is rejected at validation (no gas spent). */
   actions: ActionSpec[];
-  /** ERC-20 spending caps, applied to actions whose target is that token. Cumulative for the session's life. */
+  /**
+   * ERC-20 spending caps, applied to the action whose target is that token. Cumulative for the session's life.
+   * Only one action per token can carry the cap: Smart Sessions counts each function separately, so the same cap on
+   * `transfer` and `approve` would be two budgets, not one. `buildSession` throws on a second one.
+   */
   spend?: { token: Address; limit: bigint }[];
   /** Max native value per UserOp (wei). */
   valueLimit?: bigint;
@@ -52,13 +57,24 @@ const DUMMY_OWNER = "0x0000000000000000000000000000000000000001" as const;
 /** Translate a SessionSpec into a Smart Sessions `Session` for Kernel + its permissionId. */
 export function buildSession(spec: SessionSpec, chainId: number): BuiltSession {
   const spendByToken = new Map((spec.spend ?? []).map((s) => [s.token.toLowerCase(), s.limit]));
+  // Smart Sessions keys a policy's state by (permission, target, selector). The same limit on two functions of one
+  // token is therefore two independent counters: spend it through `transfer`, then again through `approve`.
+  // So the limit goes on exactly one action per token; anything else on that token needs its own policy.
+  const spendAction = new Map<string, string>();
 
   const actions = spec.actions.map((a) => {
     const selector = a.selector ?? (a.signature ? toFunctionSelector(a.signature) : undefined);
     if (!selector) throw new Error(`action ${a.target}: selector or signature required`);
     const policies: PolicyRef[] = [...(a.policies ?? [])];
     const limit = a.spendLimit === false ? undefined : spendByToken.get(a.target.toLowerCase());
-    if (limit !== undefined) policies.push(getSpendingLimitsPolicy([{ token: a.target, limit }]));
+    if (limit !== undefined) {
+      const token = a.target.toLowerCase(), name = a.signature ?? selector, prev = spendAction.get(token);
+      if (prev !== undefined) throw new Error(
+        `spend limit on ${a.target} would apply to both ${prev} and ${name}. Each function has its own counter on-chain, so the agent could move the limit once through each. ` +
+        "Keep the limit on one action and give the other `spendLimit: false` with its own `policies` (as feeApproveAction does) — without a policy that action is unlimited.");
+      spendAction.set(token, name);
+      policies.push(getSpendingLimitsPolicy([{ token: a.target, limit }]));
+    }
     if (policies.length === 0) policies.push(getSudoPolicy());
     return { actionTarget: a.target, actionTargetSelector: selector, actionPolicies: policies.map((p) => ({ policy: p.address, initData: p.initData })) };
   });
